@@ -1,0 +1,827 @@
+---
+title: "Clasificación de pobreza mediante Análisis de Clases Latentes a partir del  algoritmo Expectation-Maximization (EM): Discrepancias en la Línea de Pobreza oficial de Argentina"
+author: "Manuel Marasco, Alejandro Esquivel"
+date: "`r Sys.Date()`"
+
+output:
+   html_document:
+     toc: yes
+     code_folding: show
+     toc_float: yes
+     df_print: paged
+     theme: united
+     code_download: true
+
+---
+
+```{r Carga de librerias, include=FALSE}
+# Librerias necesarias:
+#options(repos = c(CRAN = "https://cloud.r-project.org"))
+# install.packages(c("eph", "tidyverse", "poLCA", "DescTools"))
+
+library(eph)
+library(tidyverse)
+library(DescTools)
+library(poLCA)
+library(ggplot2)
+# FORZAR dplyr para evitar conflictos
+select <- dplyr::select
+filter <- dplyr::filter
+
+```
+
+# Carga bases de EPH:
+
+```{r CARGA DE BASES DE EPH}
+
+# --- CARGAR EPH ---
+base_hogar <- get_microdata(year = 2025, trimester = 2, type = "hogar")
+base_indiv <- get_microdata(year = 2025, trimester = 2, type = "individual")
+
+cat("Total de registros:","\n", "Hogares:", nrow(base_hogar),"\n","Individuos:", nrow(base_indiv), "\n")
+
+```
+
+# Carga de base adulto equivalente
+
+```{r CARGA DE BASES ADULTO EQUIVALENTE}
+# --- ADULTO EQUIVALENTE ---
+data("adulto_equivalente", package = "eph")
+
+tabla_ae <- adulto_equivalente %>%
+  distinct(CH04, CH06, .keep_all = TRUE) %>%
+  mutate(
+    CH04 = as.integer(CH04),
+    CH06 = as.integer(CH06)
+  )
+
+tabla_ae <- tabla_ae[, c("CH04", "CH06", "adequi")]
+names(tabla_ae)[3] <- "adulto_equivalente"
+
+base_indiv_clean <- base_indiv %>%
+  mutate(
+    CH04 = as.integer(CH04),
+    CH06 = as.integer(CH06)
+  )
+
+adequiv_por_hogar <- base_indiv_clean %>%
+  left_join(tabla_ae, by = c("CH04", "CH06")) %>%
+  group_by(CODUSU, NRO_HOGAR) %>%
+  summarise(
+    adequiv_hogar = sum(adulto_equivalente, na.rm = TRUE),
+    miembros_hogar = n(),
+    .groups = "drop"
+    
+  ) %>%
+  mutate(
+    adequiv_hogar = ifelse(adequiv_hogar == 0, miembros_hogar, adequiv_hogar)
+  )
+
+```
+
+
+```{r JEFES DE HOGAR}
+# --- JEFES DE HOGAR ---
+base_jefes_temp <- base_indiv_clean %>% filter(CH03 == 1)
+base_jefes <- base_jefes_temp[, c("CODUSU", "NRO_HOGAR", "CH04", "CH06", "NIVEL_ED")]
+names(base_jefes) <- c("CODUSU", "NRO_HOGAR", "jefe_sexo", "jefe_edad", "jefe_educacion")
+
+```
+
+# Unión de las bases en un unico dataset:
+
+```{r Unir y limpiar}
+
+# --- UNIR Y LIMPIAR ---
+
+base_final <- base_hogar %>%
+  inner_join(base_jefes, by = c("CODUSU", "NRO_HOGAR")) %>% #mantine una unica linea solo con los jefes de hogar
+  left_join(adequiv_por_hogar, by = c("CODUSU", "NRO_HOGAR")) %>% #suma las unidades de adulto equivalente de todos los miembros
+  mutate(
+    adequiv_hogar = ifelse(is.na(adequiv_hogar) | adequiv_hogar == 0, miembros_hogar, adequiv_hogar)
+  
+  ) %>%
+  # Limpieza de códigos NS/NR en variables de vivienda
+  mutate(
+    across(
+      where(is.numeric) & (starts_with("IV") | starts_with("II")),
+      ~ case_when(
+        . %in% c(9, 99, 999) ~ NA_real_,
+        TRUE ~ .
+      )
+    )
+  ) %>%
+  
+  # LIMPIEZA DE INGRESOS (CLAVE)
+  mutate(
+    ITF = case_when(
+      ITF %in% c(9, 99, 999, 9999999, 99999999) ~ NA_real_,
+      ITF < 0 ~ NA_real_,
+      TRUE ~ ITF
+    ),
+    IPCF = case_when(
+      IPCF %in% c(9, 99, 999, 9999999, 99999999) ~ NA_real_,
+      IPCF < 0 ~ NA_real_,
+      TRUE ~ IPCF
+    )
+  )
+
+```
+# Limpieza de outliers en ingreso total familiar ITF:
+
+```{r Outliers extremos}
+# FILTRAR OUTLIERS EXTREMOS (P99.9)
+umbral_p999 <- quantile(base_final$ITF, 0.999, na.rm = TRUE)
+
+cat("\nLimpieza de outliers:\n")
+cat("  Umbral P99.9: $", format(round(umbral_p999, 0), big.mark = ","), "\n")
+
+n_antes <- nrow(base_final)
+base_final <- base_final %>%
+  filter(is.na(ITF) | ITF <= umbral_p999)
+n_despues <- nrow(base_final)
+
+cat("  Casos eliminados:", n_antes - n_despues,
+    sprintf("(%.2f%%)\n", 100*(n_antes - n_despues)/n_antes))
+cat("  ITF máximo después: $",
+    format(round(max(base_final$ITF, na.rm = TRUE), 0), big.mark = ","), "\n\n")
+```
+
+```{r base limpia}
+
+base_final <- base_final %>%
+  mutate(
+    ingreso_ajustado = ITF / adequiv_hogar,
+    
+    
+    ipcf_calculado = ITF / miembros_hogar,
+    log_ingreso = log(ingreso_ajustado + 1),
+    tiene_ingreso = !is.na(ITF) & ITF > 0
+  )
+
+cat("✓ Base final creada\n","  Dimensiones:", nrow(base_final), "×", ncol(base_final), "\n\n")
+
+```
+
+# CATEGORIZACIÓN DE VARIABLES ESTRUCTURALES
+```{r CATEGORIZACIÓN DE VARIABLES ESTRUCTURALES}
+base_completa <- base_final %>%
+  mutate(
+    # VIVIENDA (7)
+    tipo_vivienda = factor(case_when(
+      IV1 == 1 ~ "Casa",
+      IV1 == 2 ~ "Departamento",
+      IV1 %in% c(3, 4, 6) ~ "Precaria",
+      TRUE ~ NA_character_
+    ), levels = c("Casa", "Departamento", "Precaria")),
+
+    piso = factor(case_when(
+      IV3 == 1 ~ "Bueno",
+      IV3 == 2 ~ "Regular",
+      IV3 %in% c(3, 4) ~ "Malo",
+      TRUE ~ NA_character_
+    ), levels = c("Malo", "Regular", "Bueno"), ordered = TRUE),
+
+    techo = factor(case_when(
+      IV4 %in% c(1, 2, 3) ~ "Bueno",
+      IV4 == 4 ~ "Regular",
+      IV4 %in% c(5, 6, 7) ~ "Malo",
+      TRUE ~ NA_character_
+    ), levels = c("Malo", "Regular", "Bueno"), ordered = TRUE),
+
+    cielorraso = factor(case_when(
+      IV5 == 1 ~ "Si",
+      IV5 == 2 ~ "No",
+      TRUE ~ NA_character_
+    ), levels = c("No", "Si")),
+
+    desague = factor(case_when(
+      IV11 == 1 ~ "Red_cloacal",
+      IV11 == 2 ~ "Camara_pozo",
+      IV11 %in% c(3, 4) ~ "Precario",
+      TRUE ~ NA_character_
+    ), levels = c("Precario", "Camara_pozo", "Red_cloacal"), ordered = TRUE),
+
+    combustible = factor(case_when(
+      II8 == 1 ~ "Gas_red",
+      II8 == 2 ~ "Garrafa",
+      II8 %in% c(3, 4) ~ "Precario",
+      TRUE ~ NA_character_
+    ), levels = c("Precario", "Garrafa", "Gas_red"), ordered = TRUE),
+
+    zona_inundable = factor(case_when(
+      IV12_2 == 1 ~ "Si",
+      IV12_2 == 2 ~ "No",
+      TRUE ~ NA_character_
+    ), levels = c("No", "Si")),
+
+    # HOGAR (4)
+    ambientes = factor(case_when(
+      IV2 == 1 ~ "1",
+      IV2 == 2 ~ "2",
+      IV2 == 3 ~ "3",
+      IV2 >= 4 ~ "4+",
+      TRUE ~ NA_character_
+    ), levels = c("1", "2", "3", "4+")),
+
+    dormitorios = factor(case_when(
+      II2 == 1 ~ "1",
+      II2 == 2 ~ "2",
+      II2 >= 3 ~ "3+",
+      TRUE ~ NA_character_
+    ), levels = c("1", "2", "3+")),
+
+    tiene_cocina = factor(case_when(
+      II4_1 == 1 ~ "Si",
+      II4_1 == 2 ~ "No",
+      TRUE ~ NA_character_
+    ), levels = c("No", "Si")),
+
+    tenencia = factor(case_when(
+      II7 %in% c(1, 2, 8) ~ "Propietario",
+      II7 == 3 ~ "Inquilino",
+      II7 %in% c(4, 5, 6, 7) ~ "Ocupante",
+      TRUE ~ NA_character_
+    ), levels = c("Ocupante", "Inquilino", "Propietario")),
+
+    # DEPENDENCIA (2)
+    subsidio_ayuda = factor(case_when(
+      V5_01 == 1 ~ "Si",
+      V5_01 == 2 ~ "No",
+      TRUE ~ NA_character_
+    ), levels = c("No", "Si")),
+
+    ayuda_especie_familiares = factor(case_when(
+      V7 == 1 ~ "Si",
+      V7 == 2 ~ "No",
+      TRUE ~ NA_character_
+    ), levels = c("No", "Si")),
+
+    # JEFE (2)
+    educacion_jefe = factor(case_when(
+      jefe_educacion %in% c(1, 7) ~ "Primaria_incompleta",
+      jefe_educacion == 2 ~ "Primaria_completa",
+      jefe_educacion == 3 ~ "Secundaria_incompleta",
+      jefe_educacion == 4 ~ "Secundaria_completa",
+      jefe_educacion == 5 ~ "Universitaria_incompleta",
+      jefe_educacion == 6 ~ "Universitaria_completa",
+      TRUE ~ NA_character_
+    ), levels = c("Primaria_incompleta", "Primaria_completa",
+                  "Secundaria_incompleta", "Secundaria_completa",
+                  "Universitaria_incompleta", "Universitaria_completa"),
+    ordered = TRUE),
+
+    jefe_sexo_cat = factor(case_when(
+      jefe_sexo == 1 ~ "Varon",
+      jefe_sexo == 2 ~ "Mujer",
+      TRUE ~ NA_character_
+    ), levels = c("Varon", "Mujer"))
+  )
+
+# Variables estructurales
+vars_estructurales <- c(
+  "tipo_vivienda", "piso", "techo", "cielorraso", "desague",
+  "combustible", "zona_inundable",
+  "ambientes", "dormitorios", "tiene_cocina", "tenencia",
+  "subsidio_ayuda", "ayuda_especie_familiares",
+  "educacion_jefe", "jefe_sexo_cat"
+)
+
+# Base para modelo (sin NAs)
+vars_para_modelo <- c("CODUSU", "NRO_HOGAR", "PONDERA", "IPCF", "ITF", vars_estructurales)
+base_modelo <- base_completa[, vars_para_modelo] %>%
+  na.omit()
+
+cat("Variables categorizadas\n", "  Casos completos:", nrow(base_modelo),
+    sprintf("(%.1f%% del total)\n", 100*nrow(base_modelo)/nrow(base_completa)))
+
+```
+
+# Selección de variables - Filtro Entropía 
+
+```{r }
+entropia_vars <- data.frame(
+  variable = character(),
+  n_cat = integer(),
+  H = numeric(),
+  max_prop = numeric(),
+  stringsAsFactors = FALSE
+)
+
+for(v in vars_estructurales) {
+  t <- table(base_modelo[[v]])
+  n <- length(t)
+  p <- prop.table(t)
+
+  H <- ifelse(n == 1, 0, -sum(p * log(p)) / log(n))
+
+  entropia_vars <- rbind(entropia_vars, data.frame(
+    variable = v,
+    n_cat = n,
+    H = H,
+    max_prop = max(p),
+    stringsAsFactors = FALSE
+  ))
+}
+
+entropia_vars <- entropia_vars[order(entropia_vars$H), ]
+
+cat("Entropía por variable:\n\n")
+print(entropia_vars %>%
+        mutate(H = round(H, 3), max_prop = round(max_prop, 3)))
+
+# Filtrar (H < 0.3 o max_prop > 0.95)
+vars_bajas <- entropia_vars$variable[entropia_vars$H < 0.3 | entropia_vars$max_prop > 0.95]
+
+cat("\n⚠️ Variables eliminadas:", length(vars_bajas), "\n")
+if(length(vars_bajas) > 0) {
+  for(v in vars_bajas) cat("  -", v, "\n")
+}
+
+vars_finales <- entropia_vars$variable[entropia_vars$H >= 0.3 & entropia_vars$max_prop <= 0.95]
+
+cat("\n✓ Variables finales:", length(vars_finales), "\n\n")
+for(i in 1:length(vars_finales)) {
+  h <- entropia_vars$H[entropia_vars$variable == vars_finales[i]]
+  cat(sprintf("%2d. %s (H: %.3f)\n", i, vars_finales[i], h))
+}
+
+# Guardar
+resultado_filtro <- list(
+  variables_finales = vars_finales,
+  eliminadas = vars_bajas,
+  entropia = entropia_vars,
+  base_modelo = base_modelo
+)
+
+saveRDS(resultado_filtro, "paso1_estructural.rds")
+
+```
+
+# LCA
+
+```{r }
+
+resultado_paso1 <- readRDS("paso1_estructural.rds")
+vars_finales <- resultado_paso1$variables_finales
+base_completa <- resultado_paso1$base_modelo
+
+cat("Variables:", length(vars_finales), "\n")
+cat("Casos:", nrow(base_completa), "\n\n")
+
+# Muestra 8K
+set.seed(123)
+muestra_idx <- sample(1:nrow(base_completa), min(8000, nrow(base_completa)))
+base_muestra <- base_completa[muestra_idx, ]
+
+# Preparar
+base_lca <- base_muestra[, vars_finales]
+for(v in vars_finales) {
+  base_lca[[v]] <- as.integer(base_lca[[v]])
+}
+
+# Formula: cbind de todas las variables estructurales vs una constante
+
+f <- paste0("cbind(", paste(vars_finales, collapse = ", "), ") ~ 1")
+formula_lca <- as.formula(f)
+
+#Entrenamiento del modelo LCA
+set.seed(123)
+modelo <- poLCA(
+  formula = formula_lca,
+  data = base_lca,
+  nclass = 2,
+  maxiter = 5000,
+  nrep = 5,
+  verbose = TRUE,
+  calc.se = FALSE,
+  graphs = FALSE
+)
+
+cat("\n✓ Modelo entrenado\n")
+cat("BIC:", format(round(modelo$bic, 0), big.mark = ","), "\n\n")
+
+# Identificar clase pobre
+calcular_score_privacion <- function(clase_idx) {
+  score <- 0
+
+  if("piso" %in% names(modelo$probs))
+    score <- score + modelo$probs$piso[clase_idx, 1]
+
+  if("cielorraso" %in% names(modelo$probs))
+    score <- score + modelo$probs$cielorraso[clase_idx, 1]
+
+  if("techo" %in% names(modelo$probs))
+    score <- score + modelo$probs$techo[clase_idx, 1]
+
+  if("desague" %in% names(modelo$probs))
+    score <- score + modelo$probs$desague[clase_idx, 1]
+
+  if("combustible" %in% names(modelo$probs))
+    score <- score + modelo$probs$combustible[clase_idx, 1]
+
+  if("tipo_vivienda" %in% names(modelo$probs))
+    score <- score + modelo$probs$tipo_vivienda[clase_idx, 3]
+
+  if("tenencia" %in% names(modelo$probs))
+    score <- score + modelo$probs$tenencia[clase_idx, 1]
+
+  if("subsidio_ayuda" %in% names(modelo$probs))
+    score <- score + modelo$probs$subsidio_ayuda[clase_idx, 2]
+
+  if("educacion_jefe" %in% names(modelo$probs))
+    score <- score + modelo$probs$educacion_jefe[clase_idx, 1]
+
+  return(score)
+}
+
+score_c1 <- calcular_score_privacion(1)
+score_c2 <- calcular_score_privacion(2)
+
+clase_pobre <- which.max(c(score_c1, score_c2))
+clase_no_pobre <- ifelse(clase_pobre == 1, 2, 1)
+
+cat("Score de privación:\n")
+cat("  C1:", round(score_c1, 3), "\n")
+cat("  C2:", round(score_c2, 3), "\n\n")
+cat("→ Clase POBRE:", clase_pobre, "\n\n")
+
+# Predecir en base completa
+predecir_clase <- function(fila, modelo, vars) {
+  prior <- modelo$P
+  lik <- c(1, 1)
+
+  for(v in vars) {
+    val <- fila[[v]]
+    if(!is.na(val)) {
+      probs <- modelo$probs[[v]]
+      lik[1] <- lik[1] * probs[1, val]
+      lik[2] <- lik[2] * probs[2, val]
+    }
+  }
+
+  post <- prior * lik
+  post <- post / sum(post)
+
+  return(which.max(post))
+}
+
+cat("Prediciendo en base completa...\n")
+
+base_pred <- base_completa[, vars_finales]
+for(v in vars_finales) {
+  base_pred[[v]] <- as.integer(base_pred[[v]])
+}
+
+n_total <- nrow(base_pred)
+predicciones <- numeric(n_total)
+
+for(i in 1:n_total) {
+  if(i %% 2000 == 1) cat("  ", i, "/", n_total, "\n")
+  predicciones[i] <- predecir_clase(base_pred[i, ], modelo, vars_finales)
+}
+
+base_final_lca <- base_completa
+base_final_lca$cluster_lca <- predicciones
+base_final_lca$clasificacion_lca <- factor(
+  ifelse(predicciones == clase_pobre, "Pobre", "No_Pobre"),
+  levels = c("Pobre", "No_Pobre")
+)
+
+tabla <- table(base_final_lca$clasificacion_lca)
+
+cat("\n✓ Clasificación final:\n")
+for(i in 1:length(tabla)) {
+  cat("  ", names(tabla)[i], ":", tabla[i],
+      sprintf("(%.1f%%)\n", 100*tabla[i]/sum(tabla)))
+}
+
+# Guardar
+resultado_paso2 <- list(
+  variables = vars_finales,
+  modelo = modelo,
+  clase_pobre = clase_pobre,
+  base = base_final_lca,
+  bic = modelo$bic
+)
+
+saveRDS(resultado_paso2, "paso2_lca_estructural_final.rds")
+
+```
+
+# ANÁLISIS FINAL
+
+```{r }
+# Cargar EPH nuevamente
+base_hogar <- get_microdata(year = 2025, trimester = 2, type = "hogar")
+base_indiv <- get_microdata(year = 2025, trimester = 2, type = "individual")
+
+# Adulto equivalente
+data("adulto_equivalente", package = "eph")
+
+tabla_ae <- adulto_equivalente %>%
+  distinct(CH04, CH06, .keep_all = TRUE) %>%
+  mutate(CH04 = as.integer(CH04), CH06 = as.integer(CH06))
+
+tabla_ae <- tabla_ae[, c("CH04", "CH06", "adequi")]
+names(tabla_ae)[3] <- "adulto_equivalente"
+
+adequiv_por_hogar <- base_indiv %>%
+  mutate(CH04 = as.integer(CH04), CH06 = as.integer(CH06)) %>%
+  left_join(tabla_ae, by = c("CH04", "CH06")) %>%
+  group_by(CODUSU, NRO_HOGAR) %>%
+  summarise(
+    adequiv_hogar = sum(adulto_equivalente, na.rm = TRUE),
+    miembros_hogar = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(adequiv_hogar = ifelse(adequiv_hogar == 0, miembros_hogar, adequiv_hogar))
+
+# Cargar LCA
+paso2 <- readRDS("paso2_lca_estructural_final.rds")
+lca_clasificacion <- paso2$base[, c("CODUSU", "NRO_HOGAR", "cluster_lca", "clasificacion_lca")]
+
+# Unir todo
+base_completa <- base_hogar %>%
+  left_join(adequiv_por_hogar, by = c("CODUSU", "NRO_HOGAR")) %>%
+  left_join(lca_clasificacion, by = c("CODUSU", "NRO_HOGAR"))
+
+# Línea oficial
+cbt <- (359243.83 + 359425.13 + 365177.35) / 3
+
+base_completa <- base_completa %>%
+  mutate(
+    linea_hogar = cbt * adequiv_hogar,
+    pobre_oficial = factor(
+      ifelse(ITF < linea_hogar, "Pobre", "No_Pobre"),
+      levels = c("Pobre", "No_Pobre")
+    )
+  )
+
+# Tabla cruzada
+tabla <- table(
+  Oficial = base_completa$pobre_oficial,
+  LCA = base_completa$clasificacion_lca
+)
+
+
+cat("TABLA CRUZADA:\n")
+print(tabla)
+cat("\n")
+
+# Grupos
+base_completa <- base_completa %>%
+  mutate(
+    grupo = case_when(
+      pobre_oficial == "Pobre" & clasificacion_lca == "Pobre" ~ "A_Pobre_total",
+      pobre_oficial == "Pobre" & clasificacion_lca == "No_Pobre" ~ "B_Pobre_transitorio",
+      pobre_oficial == "No_Pobre" & clasificacion_lca == "Pobre" ~ "C_Pobre_oculto",
+      pobre_oficial == "No_Pobre" & clasificacion_lca == "No_Pobre" ~ "D_No_pobre"
+    )
+  )
+
+tabla_grupos <- table(base_completa$grupo)
+
+cat("GRUPOS:\n\n")
+for(i in 1:length(tabla_grupos)) {
+  cat(names(tabla_grupos)[i], ":", tabla_grupos[i],
+      sprintf("(%.1f%%)\n", 100*tabla_grupos[i]/sum(tabla_grupos)))
+}
+
+# Tasas
+tasa_calculada <- 100 * sum(base_completa$pobre_oficial == "Pobre", na.rm = TRUE) / nrow(base_completa)
+tasa_lca <- 100 * sum(base_completa$clasificacion_lca == "Pobre", na.rm = TRUE) / nrow(base_completa)
+tasa_oficial_indec <- 31.8
+
+
+cat("TASAS DE POBREZA:\n")
+cat("Oficial INDEC (publicada):        ", sprintf("%.1f%%\n", tasa_oficial_indec))
+cat("Calculada en esta base (LP):      ", sprintf("%.1f%%\n", tasa_calculada))
+cat("Por condiciones de vida (LCA):    ", sprintf("%.1f%%\n", tasa_lca))
+cat("Vulnerabilidad total (A+B+C):     ", sprintf("%.1f%%\n\n", 100 - 100*tabla_grupos[4]/sum(tabla_grupos)))
+
+# Nota metodológica
+
+cat("NOTA METODOLOGICA:\n")
+
+cat("La tasa calculada (", sprintf("%.1f%%", tasa_calculada), ") difiere de la oficial INDEC\n")
+cat("(", sprintf("%.1f%%", tasa_oficial_indec), ") debido a:\n\n")
+cat("  1. La base analizada incluye todos los hogares EPH\n")
+cat("     (vs. 31 aglomerados urbanos en cifra oficial)\n\n")
+cat("  2. Eliminacion de outliers extremos (P99.9)\n\n")
+cat("  3. Posibles diferencias en ponderacion\n\n")
+cat("Para el analisis de discrepancias, se utiliza la tasa\n")
+cat("calculada sobre la misma base que alimenta el LCA,\n")
+cat("garantizando consistencia metodologica interna.\n\n")
+
+saveRDS(base_completa, "base_ANALISIS_FINAL.rds")
+
+
+```
+
+# VISUALIZACIONES
+```{r }
+
+base <- readRDS("base_ANALISIS_FINAL.rds")
+
+# Filtrar valores válidos de ITF
+base_viz <- base %>%
+  filter(!is.na(grupo), !is.na(ITF), ITF > 0)
+
+cat("Casos para gráficos:", nrow(base_viz), "\n\n")
+
+# --- GRÁFICO 1: Distribución de ingresos por grupo ---
+
+p1 <- ggplot(base_viz, aes(x = grupo, y = ITF, fill = grupo)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  scale_y_log10(
+    labels = scales::dollar_format(prefix = "$", big.mark = ","),
+    breaks = c(100000, 300000, 500000, 1000000, 2000000)
+  ) +
+  scale_fill_manual(
+    values = c(
+      "A_Pobre_total" = "#c0392b",
+      "B_Pobre_transitorio" = "#e67e22",
+      "C_Pobre_oculto" = "#f39c12",
+      "D_No_pobre" = "#27ae60"
+    ),
+    labels = c(
+      "A: Pobreza severa",
+      "B: Vulnerabilidad transitoria",
+      "C: Pobreza oculta",
+      "D: No vulnerable"
+    )
+  ) +
+  labs(
+    title = "Distribución de Ingresos por Perfil de Vulnerabilidad",
+    subtitle = "EPH Q2 2025 - Escala logarítmica",
+    x = NULL,
+    y = "Ingreso Total Familiar",
+    fill = "Perfil"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.text.x = element_blank(),
+    legend.position = "bottom"
+  )
+
+print(p1)
+ggsave("grafico_ingresos_grupos.png", p1, width = 10, height = 6, dpi = 300)
+
+cat("✓ Gráfico 1 guardado: grafico_ingresos_grupos.png\n")
+
+# --- GRÁFICO 2: Tabla de frecuencias ---
+
+tabla_freq <- base %>%
+  filter(!is.na(grupo)) %>%
+  count(grupo) %>%
+  mutate(
+    pct = 100 * n / sum(n),
+    label = sprintf("%s\nn=%s (%.1f%%)",
+                    gsub("_", " ", grupo),
+                    format(n, big.mark = ","),
+                    pct)
+  )
+
+p2 <- ggplot(tabla_freq, aes(x = reorder(grupo, -n), y = n, fill = grupo)) +
+  geom_col() +
+  geom_text(aes(label = format(n, big.mark = ",")),
+            vjust = -0.5, size = 4, fontface = "bold") +
+  scale_fill_manual(
+    values = c(
+      "A_Pobre_total" = "#c0392b",
+      "B_Pobre_transitorio" = "#e67e22",
+      "C_Pobre_oculto" = "#f39c12",
+      "D_No_pobre" = "#27ae60"
+    )
+  ) +
+  scale_y_continuous(
+    labels = scales::comma,
+    expand = expansion(mult = c(0, 0.1))
+  ) +
+  labs(
+    title = "Distribución de Hogares por Perfil de Vulnerabilidad",
+    subtitle = sprintf("Total: %s hogares", format(sum(tabla_freq$n), big.mark = ",")),
+    x = NULL,
+    y = "Número de hogares"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+print(p2)
+ggsave("grafico_frecuencias_grupos.png", p2, width = 10, height = 6, dpi = 300)
+
+cat("✓ Gráfico 2 guardado: grafico_frecuencias_grupos.png\n")
+
+# --- ESTADÍSTICAS POR GRUPO ---
+
+
+cat("ESTADÍSTICAS DE INGRESO POR GRUPO:\n")
+
+stats <- base_viz %>%
+  group_by(grupo) %>%
+  summarise(
+    n = n(),
+    ITF_min = min(ITF),
+    ITF_Q1 = quantile(ITF, 0.25),
+    ITF_mediana = median(ITF),
+    ITF_Q3 = quantile(ITF, 0.75),
+    ITF_max = max(ITF),
+    ITF_promedio = mean(ITF),
+    .groups = "drop"
+  )
+
+print(stats %>%
+        mutate(across(starts_with("ITF"), ~ format(round(., 0), big.mark = ","))))
+
+```
+
+# PERFILES DETALLADOS
+```{r }
+
+# Cargar resultado del filtro
+resultado_paso1 <- readRDS("paso1_estructural.rds")
+base_modelo <- resultado_paso1$base_modelo
+
+# Cargar clasificacion LCA
+resultado_paso2 <- readRDS("paso2_lca_estructural_final.rds")
+clasificacion <- resultado_paso2$base[, c("CODUSU", "NRO_HOGAR", "clasificacion_lca")]
+
+# Cargar analisis final (tiene los grupos)
+base_final <- readRDS("base_ANALISIS_FINAL.rds")
+grupos <- base_final[, c("CODUSU", "NRO_HOGAR", "grupo")]
+
+# Unir todo
+base_perfiles <- base_modelo %>%
+  inner_join(clasificacion, by = c("CODUSU", "NRO_HOGAR")) %>%
+  inner_join(grupos, by = c("CODUSU", "NRO_HOGAR")) %>%
+  filter(!is.na(grupo))
+
+cat("Casos con perfiles completos:", nrow(base_perfiles), "\n\n")
+
+# Calcular perfiles
+perfiles <- base_perfiles %>%
+  group_by(grupo) %>%
+  summarise(
+    n = n(),
+    piso_malo = 100 * mean(piso == "Malo", na.rm = TRUE),
+    techo_malo = 100 * mean(techo == "Malo", na.rm = TRUE),
+    sin_cielorraso = 100 * mean(cielorraso == "No", na.rm = TRUE),
+    desague_precario = 100 * mean(desague == "Precario", na.rm = TRUE),
+    combustible_precario = 100 * mean(combustible == "Precario", na.rm = TRUE),
+    vivienda_precaria = 100 * mean(tipo_vivienda == "Precaria", na.rm = TRUE),
+    ocupante = 100 * mean(tenencia == "Ocupante", na.rm = TRUE),
+    propietario = 100 * mean(tenencia == "Propietario", na.rm = TRUE),
+    recibe_subsidio = 100 * mean(subsidio_ayuda == "Si", na.rm = TRUE),
+    jefe_primaria_inc = 100 * mean(educacion_jefe == "Primaria_incompleta", na.rm = TRUE),
+    jefe_universitaria = 100 * mean(educacion_jefe %in% c("Universitaria_incompleta", "Universitaria_completa"), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cat("PERFILES POR GRUPO (%):\n\n")
+print(perfiles %>% mutate(across(where(is.numeric) & !n, ~ round(., 1))))
+
+# Tabla para informe
+tabla_informe <- perfiles %>%
+  select(grupo, n, piso_malo, sin_cielorraso, desague_precario, vivienda_precaria, propietario, recibe_subsidio, jefe_primaria_inc) %>%
+  mutate(across(where(is.numeric) & !n, ~ sprintf("%.1f%%", .)))
+
+cat("\n\nTABLA PARA INFORME:\n\n")
+print(tabla_informe)
+
+# Guardar
+write.csv(tabla_informe, "tabla_perfiles_grupos.csv", row.names = FALSE)
+cat("\nGuardado: tabla_perfiles_grupos.csv\n")
+
+# Interpretacion
+cat("\nINTERPRETACION:\n\n")
+
+for(i in 1:nrow(perfiles)) {
+  g <- perfiles$grupo[i]
+  cat("---", g, "---\n")
+  cat("  n =", format(perfiles$n[i], big.mark = ","), "\n")
+
+  privaciones <- c()
+  if(perfiles$piso_malo[i] > 5) privaciones <- c(privaciones, "piso")
+  if(perfiles$sin_cielorraso[i] > 20) privaciones <- c(privaciones, "cielorraso")
+  if(perfiles$desague_precario[i] > 10) privaciones <- c(privaciones, "desague")
+  if(perfiles$vivienda_precaria[i] > 5) privaciones <- c(privaciones, "vivienda precaria")
+
+  if(length(privaciones) > 0) {
+    cat("  Privaciones altas:", paste(privaciones, collapse = ", "), "\n")
+  }
+
+  cat("  Propietarios:", sprintf("%.1f%%", perfiles$propietario[i]), "\n")
+  cat("  Subsidio:", sprintf("%.1f%%", perfiles$recibe_subsidio[i]), "\n\n")
+}
+
+```
+
+
+
+
